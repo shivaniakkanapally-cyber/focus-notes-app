@@ -7,7 +7,12 @@ const { createClient } = require('@supabase/supabase-js');
 const app = express();
 const upload = multer({ storage: multer.memoryStorage() });
 
-app.use(cors());
+app.use(cors({
+  origin: true,
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
 app.use(express.json());
 
 const supabaseUrl = process.env.SUPABASE_URL;
@@ -163,4 +168,5 @@ app.delete('/api/tasks/:id', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`API Server running cleanly on http://localhost:${PORT}`));
+app.listen(PORT, '0.0.0.0', () => console.log(`API Server running cleanly on port ${PORT}`));
+
