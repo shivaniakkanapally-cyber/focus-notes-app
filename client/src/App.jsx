@@ -20,8 +20,8 @@ export default function App() {
   const [authError, setAuthError] = useState('');
 
   const [userEmail, setUserEmail] = useState('');
-  const [theme, setTheme] = useState('light');
-  const [bgUrl, setBgUrl] = useState('');
+  const [theme, setTheme] = useState(localStorage.getItem('focus_theme') || 'light');
+  const [bgUrl, setBgUrl] = useState(localStorage.getItem('focus_bg_url') || '');
   const [categories, setCategories] = useState(['Study', 'Exercise', 'Events', 'Meetings', 'Shopping']);
   const [activeView, setActiveView] = useState('Your Tasks');
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -40,6 +40,7 @@ export default function App() {
   const pipWindowRef = useRef(null);
   const fileInputRef = useRef(null);
   const newTaskInputRef = useRef(null);
+  const celebrationTimerRef = useRef(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -56,9 +57,14 @@ export default function App() {
       })
       .then((data) => {
         if (!data) return;
+        const nextTheme = data.profile?.theme || 'light';
+        const nextBg = data.profile?.background_url || '';
         setUserEmail(data.userEmail || '');
-        setTheme(data.profile?.theme || 'light');
-        setBgUrl(data.profile?.background_url || '');
+        setTheme(nextTheme);
+        setBgUrl(nextBg);
+        localStorage.setItem('focus_theme', nextTheme);
+        if (nextBg) localStorage.setItem('focus_bg_url', nextBg);
+        else localStorage.removeItem('focus_bg_url');
         if (data.profile?.custom_categories?.length) {
           setCategories(data.profile.custom_categories);
         }
@@ -145,7 +151,9 @@ export default function App() {
 
   const handleLogout = () => {
     localStorage.removeItem('focus_token');
+    localStorage.removeItem('focus_bg_url');
     setToken('');
+    setBgUrl('');
     setTasks([]);
     setRunningTaskId(null);
     if (pipWindowRef.current && !pipWindowRef.current.closed) pipWindowRef.current.close();
@@ -154,6 +162,7 @@ export default function App() {
   const toggleTheme = async () => {
     const nextTheme = theme === 'light' ? 'dark' : 'light';
     setTheme(nextTheme);
+    localStorage.setItem('focus_theme', nextTheme);
     await fetch(API_URL + '/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
@@ -164,15 +173,37 @@ export default function App() {
   const handleBgUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = '';
+
+    // Show local preview immediately while uploading in the background
+    const previewUrl = URL.createObjectURL(file);
+    setBgUrl(previewUrl);
+
     const formData = new FormData();
     formData.append('image', file);
-    const res = await fetch(API_URL + '/profile/background', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token },
-      body: formData
-    });
-    const data = await res.json();
-    if (data.background_url) setBgUrl(data.background_url);
+    try {
+      const res = await fetch(API_URL + '/profile/background', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + token },
+        body: formData
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.background_url) {
+        localStorage.setItem('focus_bg_url', data.background_url);
+        const img = new Image();
+        img.onload = () => {
+          setBgUrl(data.background_url);
+          URL.revokeObjectURL(previewUrl);
+        };
+        img.onerror = () => {
+          setBgUrl(data.background_url);
+          URL.revokeObjectURL(previewUrl);
+        };
+        img.src = data.background_url;
+      }
+    } catch {
+      // Keep local preview if upload fails temporarily
+    }
   };
 
   const handleAddCategory = async (e) => {
@@ -202,40 +233,109 @@ export default function App() {
     });
   };
 
+  const isTempId = (id) => String(id).startsWith('temp-');
+
   const handleAddTask = async (e) => {
     e.preventDefault();
-    if (!newTaskText.trim()) return;
+    const trimmed = newTaskText.trim();
+    if (!trimmed) return;
     const targetCategory = activeView === 'Settings' ? 'Your Tasks' : activeView;
-    const res = await fetch(API_URL + '/tasks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({
-        list_id: list?.id || null,
-        content: newTaskText.trim(),
-        position: tasks.length,
-        category: targetCategory,
-        due_date: newTaskDate || null
-      })
-    });
-    const created = await res.json();
-    if (res.ok) {
-      setTasks([...tasks, created]);
-      setNewTaskText('');
-      setNewTaskDate('');
-      if (!list && created.list_id) setList({ id: created.list_id, title: 'Your Tasks' });
+    const dueDate = newTaskDate || null;
+    const tempId = 'temp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    const optimisticTask = {
+      id: tempId,
+      list_id: list?.id || null,
+      content: trimmed,
+      position: tasks.length,
+      category: targetCategory,
+      due_date: dueDate,
+      is_completed: false,
+      pastel_color: 'none',
+      elapsed_seconds: 0
+    };
+
+    // Show immediately and clear input so repeated clicks never create duplicates
+    setTasks((prev) => [...prev, optimisticTask]);
+    setNewTaskText('');
+    setNewTaskDate('');
+
+    try {
+      const res = await fetch(API_URL + '/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({
+          list_id: list?.id || null,
+          content: trimmed,
+          position: optimisticTask.position,
+          category: targetCategory,
+          due_date: dueDate
+        })
+      });
+      const created = await res.json().catch(() => null);
+      if (res.ok && created) {
+        if (!list && created.list_id) setList({ id: created.list_id, title: 'Your Tasks' });
+        let pendingEdits = null;
+        let wasDeletedLocally = false;
+        setTasks((prev) => {
+          const local = prev.find((t) => t.id === tempId);
+          if (!local) {
+            wasDeletedLocally = true;
+            return prev;
+          }
+          const merged = {
+            ...created,
+            is_completed: local.is_completed,
+            pastel_color: local.pastel_color,
+            due_date: local.due_date,
+            elapsed_seconds: local.elapsed_seconds
+          };
+          if (
+            local.is_completed !== created.is_completed ||
+            local.pastel_color !== created.pastel_color ||
+            local.due_date !== created.due_date ||
+            local.elapsed_seconds !== created.elapsed_seconds
+          ) {
+            pendingEdits = {
+              is_completed: local.is_completed,
+              pastel_color: local.pastel_color,
+              due_date: local.due_date,
+              elapsed_seconds: local.elapsed_seconds
+            };
+          }
+          return prev.map((t) => (t.id === tempId ? merged : t));
+        });
+        if (wasDeletedLocally) {
+          fetch(API_URL + '/tasks/' + created.id, {
+            method: 'DELETE',
+            headers: { Authorization: 'Bearer ' + token }
+          });
+        } else if (pendingEdits) {
+          fetch(API_URL + '/tasks/' + created.id, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify(pendingEdits)
+          });
+        }
+      } else {
+        setTasks((prev) => prev.filter((t) => t.id !== tempId));
+      }
+    } catch {
+      setTasks((prev) => prev.filter((t) => t.id !== tempId));
     }
   };
 
   const toggleTaskTimer = async (task) => {
     if (runningTaskId === task.id) {
       setRunningTaskId(null);
-      await fetch(API_URL + '/tasks/' + task.id, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ elapsed_seconds: task.elapsed_seconds || 0 })
-      });
+      if (!isTempId(task.id)) {
+        await fetch(API_URL + '/tasks/' + task.id, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ elapsed_seconds: task.elapsed_seconds || 0 })
+        });
+      }
     } else {
-      if (runningTaskId) {
+      if (runningTaskId && !isTempId(runningTaskId)) {
         const prevTask = tasks.find((t) => t.id === runningTaskId);
         if (prevTask) {
           fetch(API_URL + '/tasks/' + prevTask.id, {
@@ -256,51 +356,60 @@ export default function App() {
       setRunningTaskId(null);
     }
 
-    const updatedTasks = tasks.map((t) =>
-      t.id === task.id ? { ...t, is_completed: nextDone, elapsed_seconds: recordedTime } : t
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === task.id ? { ...t, is_completed: nextDone, elapsed_seconds: recordedTime } : t
+      )
     );
-    setTasks(updatedTasks);
 
-    const viewTasks = updatedTasks.filter((t) => (t.category || 'Your Tasks') === activeView);
-    if (nextDone && viewTasks.length > 0 && viewTasks.every((t) => t.is_completed)) {
+    if (nextDone) {
       const randomMsg = CELEBRATION_MESSAGES[Math.floor(Math.random() * CELEBRATION_MESSAGES.length)];
       setCelebrationMsg(randomMsg);
-      setTimeout(() => setCelebrationMsg(''), 2000);
+      if (celebrationTimerRef.current) clearTimeout(celebrationTimerRef.current);
+      celebrationTimerRef.current = setTimeout(() => setCelebrationMsg(''), 1500);
     }
 
-    await fetch(API_URL + '/tasks/' + task.id, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ is_completed: nextDone, elapsed_seconds: recordedTime })
-    });
+    if (!isTempId(task.id)) {
+      await fetch(API_URL + '/tasks/' + task.id, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ is_completed: nextDone, elapsed_seconds: recordedTime })
+      });
+    }
   };
 
   const updateTaskDate = async (taskId, newDate) => {
-    setTasks(tasks.map((t) => (t.id === taskId ? { ...t, due_date: newDate || null } : t)));
-    await fetch(API_URL + '/tasks/' + taskId, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ due_date: newDate || null })
-    });
+    setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, due_date: newDate || null } : t)));
+    if (!isTempId(taskId)) {
+      await fetch(API_URL + '/tasks/' + taskId, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ due_date: newDate || null })
+      });
+    }
   };
 
   const setPastelColor = async (task, color) => {
     const nextColor = task.pastel_color === color ? 'none' : color;
-    setTasks(tasks.map((t) => (t.id === task.id ? { ...t, pastel_color: nextColor } : t)));
-    await fetch(API_URL + '/tasks/' + task.id, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ pastel_color: nextColor })
-    });
+    setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, pastel_color: nextColor } : t)));
+    if (!isTempId(task.id)) {
+      await fetch(API_URL + '/tasks/' + task.id, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ pastel_color: nextColor })
+      });
+    }
   };
 
   const deleteTask = async (id) => {
     if (runningTaskId === id) setRunningTaskId(null);
-    setTasks(tasks.filter((t) => t.id !== id));
-    await fetch(API_URL + '/tasks/' + id, {
-      method: 'DELETE',
-      headers: { Authorization: 'Bearer ' + token }
-    });
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    if (!isTempId(id)) {
+      await fetch(API_URL + '/tasks/' + id, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer ' + token }
+      });
+    }
   };
 
     const openTaskFloatingWindow = async (task) => {
@@ -375,7 +484,9 @@ export default function App() {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       body: JSON.stringify({
-        orderedTasks: reordered.map((item, idx) => ({ id: item.id, position: idx }))
+        orderedTasks: reordered
+          .map((item, idx) => ({ id: item.id, position: idx }))
+          .filter((item) => !isTempId(item.id))
       })
     });
   };
