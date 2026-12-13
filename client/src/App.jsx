@@ -2,7 +2,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Sun, Moon, Image as ImageIcon, PictureInPicture2, Play, Pause,
-  Trash2, LogOut, Plus, Calendar, Settings, Bell, CheckCircle2, FolderPlus, X
+  Trash2, LogOut, Plus, Calendar, Settings, Bell, CheckCircle2, FolderPlus, X,
+  Eye, EyeOff, Loader2
 } from 'lucide-react';
 
 const h = React.createElement;
@@ -14,6 +15,8 @@ export default function App() {
   const [isSignup, setIsSignup] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
 
   const [userEmail, setUserEmail] = useState('');
@@ -100,20 +103,43 @@ export default function App() {
 
   const handleAuth = async (e) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError('');
-    const endpoint = isSignup ? '/signup' : '/login';
-    const res = await fetch(API_URL + endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password })
-    });
-    const data = await res.json();
-    if (!res.ok) return setAuthError(data.error || 'Authentication failed');
-    if (data.session?.access_token) {
-      localStorage.setItem('focus_token', data.session.access_token);
-      setToken(data.session.access_token);
-    } else if (isSignup) {
-      setAuthError('Account created! Confirm your email or disable email confirmation in Supabase, then Log In.');
+    setAuthLoading(true);
+    try {
+      const endpoint = isSignup ? '/signup' : '/login';
+      const res = await fetch(API_URL + endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAuthError(data.error || 'Authentication failed');
+        return;
+      }
+      if (data.session?.access_token) {
+        localStorage.setItem('focus_token', data.session.access_token);
+        setToken(data.session.access_token);
+      } else if (isSignup) {
+        // Fallback login attempt in case signup succeeded without returning a session
+        const loginRes = await fetch(API_URL + '/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        const loginData = await loginRes.json().catch(() => ({}));
+        if (loginRes.ok && loginData.session?.access_token) {
+          localStorage.setItem('focus_token', loginData.session.access_token);
+          setToken(loginData.session.access_token);
+        } else {
+          setAuthError(loginData.error || 'Account created! Please log in.');
+        }
+      }
+    } catch {
+      setAuthError('Unable to reach server. Please wait a moment and try again.');
+    } finally {
+      setAuthLoading(false);
     }
   };
 
@@ -389,26 +415,49 @@ export default function App() {
             onChange: (e) => setEmail(e.target.value),
             required: true
           }),
-          h('input', {
-            className: 'auth-input',
-            type: 'password',
-            placeholder: 'Password (min 6 characters)',
-            value: password,
-            onChange: (e) => setPassword(e.target.value),
-            required: true
-          }),
+          h('div', { className: 'password-field' },
+            h('input', {
+              className: 'auth-input',
+              type: showPassword ? 'text' : 'password',
+              placeholder: 'Password (min 6 characters)',
+              value: password,
+              onChange: (e) => setPassword(e.target.value),
+              disabled: authLoading,
+              required: true
+            }),
+            h('button', {
+              type: 'button',
+              className: 'password-toggle-btn',
+              onClick: () => setShowPassword((prev) => !prev),
+              'aria-label': showPassword ? 'Hide password' : 'Show password',
+              title: showPassword ? 'Hide password' : 'Show password'
+            }, showPassword ? h(EyeOff, { size: 18 }) : h(Eye, { size: 18 }))
+          ),
           authError && h('p', { style: { color: '#ef4444', fontSize: '0.85rem', marginBottom: '12px' } }, authError),
           h('button', {
             type: 'submit',
             className: 'pill-btn primary',
+            disabled: authLoading,
             style: { width: '100%', justifyContent: 'center' }
-          }, isSignup ? 'Sign Up' : 'Log In')
+          },
+            authLoading && h(Loader2, { size: 16, className: 'spin' }),
+            authLoading
+              ? (isSignup ? 'Creating account...' : 'Logging in...')
+              : (isSignup ? 'Sign Up' : 'Log In')
+          ),
+          authLoading && h('p', { className: 'auth-loading-hint' },
+            'Waking up server — this may take 30–50 seconds on the first request...'
+          )
         ),
         h('p', { style: { marginTop: '16px', fontSize: '0.85rem', color: 'var(--muted)', textAlign: 'center' } },
           isSignup ? 'Already have an account? ' : "Don't have an account? ",
           h('span', {
-            onClick: () => { setIsSignup(!isSignup); setAuthError(''); },
-            style: { color: 'var(--text)', fontWeight: 500, cursor: 'pointer', textDecoration: 'underline' }
+            onClick: () => {
+              if (authLoading) return;
+              setIsSignup(!isSignup);
+              setAuthError('');
+            },
+            style: { color: 'var(--text)', fontWeight: 500, cursor: authLoading ? 'not-allowed' : 'pointer', textDecoration: 'underline' }
           }, isSignup ? 'Log in' : 'Sign up')
         )
       )
